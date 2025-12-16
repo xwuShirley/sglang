@@ -805,7 +805,13 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     ) -> torch.Tensor:
         """Run forward for decode using TRTLLM MLA kernel."""
         merge_query = q_rope is not None
-        if self.data_type == torch.float8_e4m3fn:
+        # Check if we should use FP8 path: native FP8 or FP4 storage (with rope tensors available)
+        float4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        is_fp4_storage = float4_dtype is not None and self.data_type == float4_dtype
+        use_fp8_path = (self.data_type == torch.float8_e4m3fn or is_fp4_storage) and all(
+            x is not None for x in [q_rope, k_rope, cos_sin_cache]
+        )
+        if use_fp8_path:
             # For FP8 path, we quantize the query and rope parts and merge them into a single tensor
             # Note: rope application in deepseek_v2.py:forward_absorb_prepare is skipped for FP8 decode path of this trtllm_mla backend
             assert all(
@@ -855,6 +861,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         # Prepare KV cache inline
         k_cache = forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id)
         kv_cache = k_cache.view(-1, self.page_size, self.kv_cache_dim).unsqueeze(1)
+
+        # FP4 storage: if FP8 path not used, convert KV cache and query to bf16
+        float4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        is_fp4_storage = float4_dtype is not None and self.data_type == float4_dtype
+        if is_fp4_storage and not use_fp8_path:
+            # FP8 path not available - convert both query and KV cache to bf16
+            kv_cache = kv_cache.to(torch.bfloat16)
+            query = query.to(torch.bfloat16)
 
         # Get metadata
         metadata = (
@@ -929,9 +943,13 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
         # TODO refactor to avoid code duplication
         merge_query = q_rope is not None
-        if (
-            self.data_type == torch.float8_e4m3fn
-        ) and forward_batch.forward_mode.is_target_verify():
+        # Check if we should use FP8 path: native FP8 or FP4 storage (with rope tensors available)
+        float4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        is_fp4_storage = float4_dtype is not None and self.data_type == float4_dtype
+        use_fp8_path = (self.data_type == torch.float8_e4m3fn or is_fp4_storage) and all(
+            x is not None for x in [q_rope, k_rope, cos_sin_cache]
+        )
+        if use_fp8_path and forward_batch.forward_mode.is_target_verify():
             # For FP8 path, we quantize the query and rope parts and merge them into a single tensor
             # Note: rope application in deepseek_v2.py:forward_absorb_prepare is skipped for FP8 decode path of this trtllm_mla backend
             assert all(
@@ -1003,10 +1021,22 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 if getattr(layer, "k_scale_float", None) is not None
                 else 1.0
             )
-            # FP4 KV cache is stored as FP4 but accessed as dequantized (bfloat16),
-            # so don't convert q to FP4
+            # FP4 storage: check if we used FP8 path above (with rope quantization)
+            # If yes, query is already in FP8. If no, convert both query and KV to bf16
             float4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
-            if not (float4_dtype is not None and self.data_type == float4_dtype):
+            is_fp4_storage = float4_dtype is not None and self.data_type == float4_dtype
+            if is_fp4_storage:
+                # Recalculate use_fp8_path to check if FP8 quantization/rope path was available
+                use_fp8_path = all(x is not None for x in [q_rope, k_rope, cos_sin_cache])
+                if use_fp8_path:
+                    # FP8 quantization/rope path was used - query is already FP8, KV cache is FP8
+                    pass
+                else:
+                    # FP8 path not available - convert both query and KV cache to bf16
+                    kv_cache = kv_cache.to(torch.bfloat16)
+                    q = q.to(torch.bfloat16)
+            else:
+                # Native FP8 or bf16
                 q = q.to(self.data_type)
 
             bmm1_scale = q_scale * k_scale * layer.scaling
@@ -1017,8 +1047,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             else:
                 max_seq_len = metadata.max_seq_len_k + metadata.max_seq_len_q
             q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
-            # FP4 KV cache is dequantized, so skip dtype assertion for FP4
-            if not (float4_dtype is not None and self.data_type == float4_dtype):
+            # Skip assertion for FP4 storage as dtype depends on path taken
+            if not is_fp4_storage:
                 assert kv_cache.dtype == self.data_type
 
             raw_out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(

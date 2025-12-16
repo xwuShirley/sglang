@@ -976,8 +976,9 @@ class MHATokenToKVPoolFP4(MHATokenToKVPool):
 
             from sglang.srt.layers.quantization.kvfp4_tensor import KVFP4QuantizeUtil
 
+            # Dequantize FP4 to FP8 for better performance with fused kernels
             cache_k_nope_fp4_dequant = KVFP4QuantizeUtil.batched_dequantize(
-                cache_k_nope_fp4, cache_k_nope_fp4_sf
+                cache_k_nope_fp4, cache_k_nope_fp4_sf, dtype=torch.float8_e4m3fn
             )
             return cache_k_nope_fp4_dequant
         return self.k_buffer[layer_id - self.start_layer]
@@ -992,8 +993,9 @@ class MHATokenToKVPoolFP4(MHATokenToKVPool):
 
             from sglang.srt.layers.quantization.kvfp4_tensor import KVFP4QuantizeUtil
 
+            # Dequantize FP4 to FP8 for better performance with fused kernels
             cache_v_nope_fp4_dequant = KVFP4QuantizeUtil.batched_dequantize(
-                cache_v_nope_fp4, cache_v_nope_fp4_sf
+                cache_v_nope_fp4, cache_v_nope_fp4_sf, dtype=torch.float8_e4m3fn
             )
             return cache_v_nope_fp4_dequant
         return self.v_buffer[layer_id - self.start_layer]
@@ -1655,8 +1657,9 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
 
             from sglang.srt.layers.quantization.kvfp4_tensor import KVFP4QuantizeUtil
 
+            # Dequantize FP4 to FP8 for better performance with fused kernels
             cache_k_nope_fp4_dequant = KVFP4QuantizeUtil.batched_dequantize(
-                cache_k_nope_fp4, cache_k_nope_fp4_sf
+                cache_k_nope_fp4, cache_k_nope_fp4_sf, dtype=torch.float8_e4m3fn
             )
             return cache_k_nope_fp4_dequant
 
